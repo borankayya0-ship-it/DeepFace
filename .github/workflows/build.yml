@@ -1,0 +1,296 @@
+name: APK derle
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Proje dosyalarini olustur
+        run: |
+          mkdir -p app/src/main/java/com/deepface/toon app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'DeepFace'
+          include ':app'
+          EOF
+          echo 'android.useAndroidX=true' > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.deepface.toon'
+            compileSdk 34
+            defaultConfig { applicationId 'com.deepface.toon'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          dependencies { implementation 'androidx.webkit:webkit:1.11.0' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="DeepFace" android:theme="@android:style/Theme.Black.NoTitleBar">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait"
+                  android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/deepface/toon/MainActivity.java <<'EOF'
+          package com.deepface.toon;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.*;
+          import androidx.webkit.WebViewAssetLoader;
+
+          public class MainActivity extends Activity {
+            private WebView web;
+            private ValueCallback<Uri[]> picker;
+            private static final String URL = "https://appassets.androidplatform.net/assets/index.html";
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              web = new WebView(this);
+              setContentView(web);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setMediaPlaybackRequiresUserGesture(false);
+              final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this)).build();
+              web.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                  return loader.shouldInterceptRequest(r.getUrl());
+                }
+              });
+              web.setWebChromeClient(new WebChromeClient() {
+                @Override public void onPermissionRequest(PermissionRequest r) { r.grant(r.getResources()); }
+                @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                  if (picker != null) picker.onReceiveValue(null);
+                  picker = cb;
+                  startActivityForResult(p.createIntent(), 1);
+                  return true;
+                }
+              });
+              if (checkSelfPermission(android.Manifest.permission.CAMERA) == 0) web.loadUrl(URL);
+              else requestPermissions(new String[]{android.Manifest.permission.CAMERA}, 2);
+            }
+            @Override public void onRequestPermissionsResult(int c, String[] p, int[] g) { web.loadUrl(URL); }
+            @Override protected void onActivityResult(int c, int result, Intent data) {
+              if (c == 1 && picker != null) {
+                picker.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+                picker = null;
+              }
+            }
+          }
+          EOF
+          cat > app/src/main/assets/math.js <<'EOF'
+          // 3 nokta eslesmesinden canvas donusum matrisi
+          function affine(s, d) {
+            const ux=s[1].x-s[0].x, uy=s[1].y-s[0].y, vx=s[2].x-s[0].x, vy=s[2].y-s[0].y;
+            const det=ux*vy-vx*uy;
+            if (Math.abs(det) < 1e-6) return null;
+            const f=(k)=>{ const p=d[1][k]-d[0][k], q=d[2][k]-d[0][k];
+              return [(p*vy-q*uy)/det, (q*ux-p*vx)/det]; };
+            const [a,c]=f('x'), [b,e]=f('y');
+            return [a,b,c,e, d[0].x-a*s[0].x-c*s[0].y, d[0].y-b*s[0].x-e*s[0].y];
+          }
+          // Karakter uzerindeki bir noktayi goz kirpma ve agiz acmaya gore kaydirir
+          function warp(x, y, pts, blinkL, blinkR, jaw) {
+            const [l,r,m]=pts, D=Math.hypot(r.x-l.x, r.y-l.y);
+            let ny=y;
+            for (const [eye,k] of [[l,blinkL],[r,blinkR]]) {
+              const dx=(x-eye.x)/D, dy=(y-eye.y)/D;
+              ny -= (y-eye.y)*0.85*k*Math.exp(-(dx*dx+dy*dy)/0.06);
+            }
+            const dx=(x-m.x)/D, dy=(y-m.y)/D;
+            if (dy > 0) ny += jaw*0.35*D*Math.min(1,dy/0.15)*Math.exp(-dx*dx/0.5-Math.pow(Math.max(0,dy-0.6),2)/0.2);
+            return ny;
+          }
+          if (typeof module !== 'undefined') module.exports = { affine, warp };
+          EOF
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!doctype html><html lang="tr"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+            html,body{margin:0;height:100%;background:#17132b;color:#fff;font:16px sans-serif}
+            body{display:flex;flex-direction:column}
+            main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+            canvas{max-width:100%;max-height:100%}
+            #msg{padding:10px;text-align:center;background:#2a2350}
+            nav{display:flex;gap:8px;padding:10px}
+            button,label{flex:1;padding:14px 4px;border:0;border-radius:24px;background:#ffcf33;color:#17132b;font:bold 15px sans-serif;text-align:center}
+          </style></head><body>
+          <div id="msg">Yükleniyor…</div>
+          <main><canvas id="view"></canvas></main>
+          <nav>
+            <label>Karakter seç<input id="file" type="file" accept="image/*" hidden></label>
+            <button id="mode">Mod: Maske</button>
+          </nav>
+          <video id="cam" playsinline muted hidden></video>
+          <script src="math.js"></script>
+          <script type="module">
+          import { FaceLandmarker, FilesetResolver } from './vision.js';
+          const $=id=>document.getElementById(id), view=$('view'), ctx=view.getContext('2d'), cam=$('cam');
+          const say=t=>$('msg').textContent=t;
+          const steps=['Ekranda SOLDAKİ göze dokun','Ekranda SAĞDAKİ göze dokun','Ağzın ortasına dokun'];
+          let toon=null, pts=[], mode=0, detector, last=-1, face=null;
+
+          // WebGL: karakteri izgara olarak cizer, izgara mimiklerle bukulur
+          const layer=document.createElement('canvas'), gl=layer.getContext('webgl'), N=40;
+          const prog=gl.createProgram();
+          for (const [t,src] of [[gl.VERTEX_SHADER,'attribute vec2 p,u;varying vec2 v;void main(){v=u;gl_Position=vec4(p,0,1);}'],
+              [gl.FRAGMENT_SHADER,'precision mediump float;uniform sampler2D s;varying vec2 v;void main(){gl_FragColor=texture2D(s,v);}']]) {
+            const s=gl.createShader(t); gl.shaderSource(s,src); gl.compileShader(s); gl.attachShader(prog,s);
+          }
+          gl.linkProgram(prog); gl.useProgram(prog);
+          const uv=[], idx=[], pos=new Float32Array((N+1)*(N+1)*2);
+          for (let j=0;j<=N;j++) for (let i=0;i<=N;i++) uv.push(i/N,j/N);
+          for (let j=0;j<N;j++) for (let i=0;i<N;i++) { const a=j*(N+1)+i, b=a+N+1; idx.push(a,a+1,b,a+1,b+1,b); }
+          const attr=(name,data)=>{ const buf=gl.createBuffer(), loc=gl.getAttribLocation(prog,name);
+            gl.bindBuffer(gl.ARRAY_BUFFER,buf); gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);
+            gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0); return buf; };
+          attr('u',new Float32Array(uv)); const posBuf=attr('p',pos);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(idx),gl.STATIC_DRAW);
+
+          function drawToon(bl,br,jaw) {
+            const w=toon.width, h=toon.height;
+            for (let j=0,k=0;j<=N;j++) for (let i=0;i<=N;i++) {
+              const x=i/N*w, y=j/N*h;
+              pos[k++]=x/w*2-1; pos[k++]=1-warp(x,y,pts,bl,br,jaw)/h*2;
+            }
+            gl.viewport(0,0,w,h); gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.bindBuffer(gl.ARRAY_BUFFER,posBuf); gl.bufferSubData(gl.ARRAY_BUFFER,0,pos);
+            gl.drawElements(gl.TRIANGLES,idx.length,gl.UNSIGNED_SHORT,0);
+            if (jaw>0.12) { // agiz ici
+              const D=Math.hypot(pts[1].x-pts[0].x,pts[1].y-pts[0].y);
+              return {x:pts[2].x, y:pts[2].y+jaw*0.1*D, rx:D*0.2, ry:jaw*0.16*D};
+            }
+          }
+
+          // Kenardan baslayarak duz arka plani seffaf yapar
+          function cutBackground(c) {
+            const x=c.getContext('2d'), im=x.getImageData(0,0,c.width,c.height), d=im.data, w=c.width, h=c.height;
+            if (d[3]<10) return;
+            const ref=[d[0],d[1],d[2]], seen=new Uint8Array(w*h), q=[];
+            for (let i=0;i<w;i++) q.push(i,(h-1)*w+i);
+            for (let j=0;j<h;j++) q.push(j*w,j*w+w-1);
+            while (q.length) {
+              const p=q.pop(); if (seen[p]) continue; seen[p]=1;
+              const o=p*4;
+              if (Math.abs(d[o]-ref[0])+Math.abs(d[o+1]-ref[1])+Math.abs(d[o+2]-ref[2])>45) continue;
+              d[o+3]=0;
+              if (p%w) q.push(p-1); if (p%w<w-1) q.push(p+1); if (p>=w) q.push(p-w); if (p<w*(h-1)) q.push(p+w);
+            }
+            x.putImageData(im,0,0);
+          }
+
+          $('file').onchange=async e=>{
+            const f=e.target.files[0]; if (!f) return;
+            try {
+              const img=await createImageBitmap(f), s=Math.min(1,768/Math.max(img.width,img.height));
+              const c=document.createElement('canvas'); c.width=img.width*s|0; c.height=img.height*s|0;
+              c.getContext('2d').drawImage(img,0,0,c.width,c.height); cutBackground(c);
+              toon=c; pts=[]; say(steps[0]);
+              layer.width=c.width; layer.height=c.height;
+              gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+              gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);
+              gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,c);
+              for (const p of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D,p,gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+            } catch (err) { say('Resim açılamadı, PNG veya JPG seç'); }
+            e.target.value='';
+          };
+          view.onpointerdown=e=>{
+            if (!toon || pts.length>=3) return;
+            const r=view.getBoundingClientRect();
+            pts.push({x:(e.clientX-r.left)*view.width/r.width, y:(e.clientY-r.top)*view.height/r.height});
+            if (pts.length<3) return say(steps[pts.length]);
+            const eyes=pts.slice(0,2).sort((a,b)=>a.x-b.x); pts=[...eyes,pts[2]];
+            if (!affine(pts,pts)) { pts=[]; return say('Noktalar aynı çizgide, tekrar: '+steps[0]); }
+            say('Hazır. Yüzünü kameraya göster');
+          };
+          $('mode').onclick=()=>{ mode=1-mode; $('mode').textContent='Mod: '+(mode?'Avatar':'Maske'); };
+
+          function size(w,h) { if (view.width!==w||view.height!==h) { view.width=w; view.height=h; } }
+          function frame() {
+            requestAnimationFrame(frame);
+            if (toon && pts.length<3) { // isaretleme ekrani
+              size(toon.width,toon.height);
+              ctx.fillStyle='#888'; ctx.fillRect(0,0,view.width,view.height); ctx.drawImage(toon,0,0);
+              ctx.fillStyle='#ff2d75';
+              for (const p of pts) { ctx.beginPath(); ctx.arc(p.x,p.y,8,0,7); ctx.fill(); }
+              return;
+            }
+            if (cam.readyState<2) return;
+            const W=cam.videoWidth, H=cam.videoHeight; size(W,H);
+            if (cam.currentTime!==last) { last=cam.currentTime; face=detector.detectForVideo(cam,performance.now()); }
+            ctx.setTransform(-1,0,0,1,W,0); ctx.drawImage(cam,0,0); ctx.setTransform(1,0,0,1,0,0);
+            if (mode && toon) { ctx.fillStyle='#4cc9b0'; ctx.fillRect(0,0,W,H); }
+            const lm=face&&face.faceLandmarks[0];
+            if (!toon || !lm) return;
+            const mid=(a,b)=>({x:(1-(lm[a].x+lm[b].x)/2)*W, y:(lm[a].y+lm[b].y)/2*H});
+            const L=mid(362,263), R=mid(33,133), M=mid(13,14);
+            const score={}; for (const c of face.faceBlendshapes[0].categories) score[c.categoryName]=c.score;
+            const clamp=v=>Math.max(0,Math.min(1,v));
+            const mouth=drawToon(clamp((score.eyeBlinkLeft-0.15)*1.8), clamp((score.eyeBlinkRight-0.15)*1.8), clamp(score.jawOpen*1.5));
+            let T;
+            if (mode) { // avatar: buyuk karakter, basin egimi ve konumu
+              const s=Math.min(W/toon.width,H/toon.height)*0.85, a=Math.atan2(R.y-L.y,R.x-L.x);
+              const c=Math.cos(a)*s, n=Math.sin(a)*s, cx=W/2+((L.x+R.x)/2-W/2)*0.4, cy=H/2+((L.y+R.y)/2-H/2)*0.4;
+              T=[c,n,-n,c, cx-c*toon.width/2+n*toon.height/2, cy-n*toon.width/2-c*toon.height/2];
+            } else T=affine(pts,[L,R,M]);
+            if (!T) return;
+            ctx.setTransform(...T); ctx.drawImage(layer,0,0);
+            if (mouth) { ctx.fillStyle='#3a0f1c'; ctx.beginPath(); ctx.ellipse(mouth.x,mouth.y,mouth.rx,mouth.ry,0,0,7); ctx.fill(); }
+            ctx.setTransform(1,0,0,1,0,0);
+          }
+
+          try {
+            const files=await FilesetResolver.forVisionTasks('./wasm');
+            const make=delegate=>FaceLandmarker.createFromOptions(files,{
+              baseOptions:{modelAssetPath:'./face_landmarker.task',delegate},
+              runningMode:'VIDEO', numFaces:1, outputFaceBlendshapes:true });
+            detector=await make('GPU').catch(()=>make('CPU'));
+            cam.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480}}});
+            await cam.play();
+            say('Karakter seç düğmesine bas');
+            frame();
+          } catch (err) { say('Hata: '+err.message+' (kamera iznini kontrol et)'); }
+          </script></body></html>
+          EOF
+      - name: MediaPipe yuz modelini indir
+        run: |
+          A=app/src/main/assets
+          npm pack @mediapipe/tasks-vision@0.10.14
+          tar -xzf mediapipe-tasks-vision-0.10.14.tgz
+          cp package/vision_bundle.mjs $A/vision.js
+          cp -r package/wasm $A/wasm
+          curl -fL -o $A/face_landmarker.task https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+      - name: Matematik testi
+        run: |
+          cat > test.js <<'EOF'
+          const assert=require('assert'), {affine,warp}=require('./app/src/main/assets/math.js');
+          const s=[{x:100,y:100},{x:200,y:100},{x:150,y:200}], d=[{x:30,y:40},{x:90,y:55},{x:50,y:120}];
+          const [a,b,c,e,tx,ty]=affine(s,d);
+          s.forEach((p,i)=>{ assert(Math.abs(a*p.x+c*p.y+tx-d[i].x)<1e-6); assert(Math.abs(b*p.x+e*p.y+ty-d[i].y)<1e-6); });
+          assert.strictEqual(affine([s[0],s[0],s[0]],d), null);
+          assert.strictEqual(warp(120,130,s,0,0,0), 130);
+          assert(warp(100,105,s,1,0,0) < 105, 'goz kapanmali');
+          assert(warp(150,220,s,0,0,1) > 240, 'cene inmeli');
+          console.log('TEST GECTI');
+          EOF
+          node test.js
+      - name: APK derle
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeepFace-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
